@@ -16,6 +16,13 @@ typedef uint32_t u32;
 
 int my_strnicmp(const wchar_t* str1, const char* str2, int limit);
 
+#ifndef EXTERN_C_START
+#define EXTERN_C_START extern "C" {
+#endif
+#ifndef EXTERN_C_END
+#define EXTERN_C_END }
+#endif
+
 
 #if HANDLE_INVALID
 //Only used detecting invalid key sequences.

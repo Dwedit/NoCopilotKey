@@ -181,7 +181,7 @@ bool RegisterRemappedKey(WORD scancodeToRemap, WORD scancodeToChangeTo)
 	{
 		if (count <= 1)
 		{
-			DeleteRegistryKey();
+			return DeleteRegistryKey();
 		}
 		else
 		{
