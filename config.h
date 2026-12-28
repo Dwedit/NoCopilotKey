@@ -30,3 +30,6 @@
 
 //Whether to allow custom keys
 #define ENABLE_CUSTOM_KEY 1
+
+//Whether to test if a keyboard scancode correctly survives a roundtrip to vkey
+#define DEBUG_SCANCODE_ROUNDTRIP 0

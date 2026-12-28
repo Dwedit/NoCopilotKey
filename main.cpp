@@ -16,6 +16,11 @@ typedef uint32_t u32;
 
 int my_strnicmp(const wchar_t* str1, const char* str2, int limit);
 
+#ifdef SMALLDEBUG
+#undef DEBUG
+#define DEBUG 1
+#endif
+
 #ifndef EXTERN_C_START
 #define EXTERN_C_START extern "C" {
 #endif
@@ -40,6 +45,10 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 {
 	return DebugMain();
 }
+int APIENTRY DebugEntryPoint()
+{
+	return DebugMain();
+}
 EXTERN_C_END
 #endif
 
@@ -53,14 +62,12 @@ EXTERN_C_END
 
 #if DEBUG
 
-#include <queue>
-#include <string>
-#include <atomic>
-#include <mutex>
-std::queue<std::string> debugStringQueue;
-std::mutex debugMutex;
 HANDLE debugEvent;
-std::atomic_bool debugQuit;
+CRITICAL_SECTION debugCriticalSection;
+volatile bool debugQuit;
+int debugQueueProducerPosition;
+int debugQueueConsumerPosition;
+char* debugQueue[256];
 
 DWORD MyGetTickCount()
 {
@@ -73,7 +80,6 @@ DWORD WINAPI DebugThreadMain(void* unused)
 {
 	AllocConsole();
 	AttachConsole(GetCurrentProcessId());
-	freopen("CON", "w", stdout);
 	SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), ENABLE_EXTENDED_FLAGS);
 
 	while (!debugQuit)
@@ -81,18 +87,20 @@ DWORD WINAPI DebugThreadMain(void* unused)
 		WaitForSingleObject(debugEvent, INFINITE);
 		while (true)
 		{
-			std::string str;
+			char* str;
+			EnterCriticalSection(&debugCriticalSection);
+			str = debugQueue[debugQueueConsumerPosition];
+			debugQueue[debugQueueConsumerPosition] = NULL;
+			LeaveCriticalSection(&debugCriticalSection);
+			if (str)
 			{
-				std::lock_guard<std::mutex> lockGuard(debugMutex);
-				if (!debugStringQueue.empty())
+				debugQueueConsumerPosition++;
+				if (debugQueueConsumerPosition == ARRAYSIZE(debugQueue))
 				{
-					str = debugStringQueue.front();
-					debugStringQueue.pop();
+					debugQueueConsumerPosition = 0;
 				}
-			}
-			if (str.length() > 0)
-			{
-				fwrite(str.c_str(), 1, str.length(), stdout);
+				WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), str, strlen(str), NULL, NULL);
+				HeapFree(GetProcessHeap(), 0, str);
 			}
 			else
 			{
@@ -212,16 +220,31 @@ int DebugMain()
 {
 	RegisterVKeyCodes();
 	debugEvent = CreateEvent(NULL, false, false, NULL);
-	HANDLE hThread = CreateThread(NULL, 0, MainThread, 0, NULL, NULL);
+	InitializeCriticalSection(&debugCriticalSection);
+	HANDLE hThread = CreateThread(NULL, 0, MainThread, 0, 0, NULL);
 	int exitCode = DebugThreadMain(0);
 	ExitProcess(exitCode);
 }
 
 void DebugPrintf2(const char* msg)
 {
+	int len = strlen(msg);
+	char* copy = (char*)HeapAlloc(GetProcessHeap(), 0, len + 1);
+	strcpy(copy, msg);
+	EnterCriticalSection(&debugCriticalSection);
+	char* existingStr = debugQueue[debugQueueProducerPosition];
+	if (existingStr != NULL)
 	{
-		std::lock_guard<std::mutex> myLock(debugMutex);
-		debugStringQueue.emplace(std::string(msg));
+		debugQueue[debugQueueProducerPosition] = NULL;
+		LeaveCriticalSection(&debugCriticalSection);
+		HeapFree(GetProcessHeap(), 0, existingStr);
+		EnterCriticalSection(&debugCriticalSection);
+	}
+	debugQueue[debugQueueProducerPosition++] = copy;
+	LeaveCriticalSection(&debugCriticalSection);
+	if (debugQueueProducerPosition == ARRAYSIZE(debugQueue))
+	{
+		debugQueueProducerPosition = 0;
 	}
 	SetEvent(debugEvent);
 }
@@ -231,7 +254,7 @@ void DebugPrintf(const char* format, ...)
 	va_list args;
 	va_start(args, format);
 	char buffer[256];
-	vsprintf_s(buffer, format, args);
+	wvsprintfA(buffer, format, args);
 	DebugPrintf2(buffer);
 	va_end(args);
 }
@@ -584,6 +607,23 @@ int APIENTRY Main()
 	reattachTimer = SetTimer(mainWindow, 2, reattachTimerDefaultInterval, &TimerHandlerToReattachHook);
 	#endif //REINSTALL_HOOK
 
+#if DEBUG
+	DebugPrintf("*** You are running a debug build of NoCopilotKey,\n    make sure you have no other instances of NoCopilotKey running,\n    and no other keyboard remapping tools. ***\n");
+	DebugPrintf("Current configuration:\n");
+	DebugPrintf("  targetVKey: %s (Copilot key becomes this key)\n", GetVKeyName(targetVKey));
+	DebugPrintf("  targetVKeyNoRepeat: %d (Whether target key repeats when held down)\n", targetVKeyNoRepeat);
+	DebugPrintf("  f23VKey: %s (To support a remapped F23 key)\n", GetVKeyName(f23VKey));
+	DebugPrintf("  f23VKey_alternate: %s (To support a remapped F23 key that has changed since bootup)\n", GetVKeyName(f23VKey_alternate));
+	DebugPrintf("  f23ScanCode: %02X (For when remapped F23 key has no vkey code)\n", f23ScanCode);
+	DebugPrintf("  f23ScanCode_alternate: %02X (For when remapped F23 key has no vkey code and remapping has changed since bootup)\n", f23ScanCode_alternate);
+	DebugPrintf("When a key appears in the log, you will see:\n");
+	DebugPrintf("  A number in milliseconds\n");
+	DebugPrintf("  Either 'Real KB' or 'Injected'\n");
+	DebugPrintf("  Either PRESS or RELEASE\n");
+	DebugPrintf("  The VKey code and VK_name for that code\n");
+	DebugPrintf("Log Starts Now:\n");
+#endif
+
 	#if WATCH_ACTIVE_WINDOW
 	//eventLastTickCount = GetTickCount() - 10;
 	weAreAdmin = IsWindowAdmin(mainWindow);
@@ -597,14 +637,6 @@ int APIENTRY Main()
 	}
 	#endif //WATCH_ACTIVE_WINDOW
 
-	#if DEBUG
-	DebugPrintf("targetVKey: %s\n", GetVKeyName(targetVKey));
-	DebugPrintf("targetVKeyNoRepeat: %d\n", targetVKeyNoRepeat);
-	DebugPrintf("f23VKey: %s\n", GetVKeyName(f23VKey));
-	DebugPrintf("f23VKey_alternate: %s\n", GetVKeyName(f23VKey_alternate));
-	DebugPrintf("f23ScanCode: %02X\n", f23ScanCode);
-	DebugPrintf("f23ScanCode_alternate: %02X\n", f23ScanCode_alternate);
-	#endif
 	MSG msg;
 	while (GetMessage(&msg, NULL, 0, 0) > 0)
 	{
@@ -641,7 +673,7 @@ void IsAdminChanged()
 		if (targetVKeyDown)
 		{
 			#if DEBUG
-			DebugPrintf("Target key is stuck due to switching to admin window\n");
+			DebugPrintf("Target key is stuck due to switching to an Admin Window\n");
 			#endif
 		}
 	}
@@ -679,7 +711,7 @@ void DoPollForegroundWindow()
 	if (foregroundWindow != activeWindow)
 	{
 		#if DEBUG
-		DebugPrintf("Active Window Changed: %p -> %p\n", activeWindow, foregroundWindow);
+		DebugPrintf("Active Window Changed: HWND %p -> %p\n", activeWindow, foregroundWindow);
 		#endif
 		activeWindow = foregroundWindow;
 		if (activeWindow != NULL)
@@ -691,11 +723,11 @@ void DoPollForegroundWindow()
 				#if DEBUG
 				if (activeWindowIsAdmin)
 				{
-					DebugPrintf("Admin Window\n");
+					DebugPrintf("Active window has become an Admin Window\n");
 				}
 				else
 				{
-					DebugPrintf("No longer Admin Window\n");
+					DebugPrintf("Active window is no longer an Admin Window\n");
 				}
 				#endif
 				IsAdminChanged();
@@ -1319,7 +1351,9 @@ LRESULT CALLBACK MyKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
 		DebugPrintf("%d %s%s0x%02X %s\n", arrivalTime, injectedMessage, pressedMessage, keyCode, GetVKeyName(keyCode));
 		DWORD extendedKey = ((hookStruct->flags & LLKHF_EXTENDED) ? 0xE000 : 0);
 		DWORD scanCode = hookStruct->scanCode + extendedKey;
+		#if DEBUG_SCANCODE_ROUNDTRIP
 		DebugPrintf("debug: scancode %02X -> %02X %s\n", scanCode, VKeyToScanCode(keyCode, 4 + (hookStruct->flags & LLKHF_EXTENDED)), GetVKeyName(ScancodeToVKey(scanCode)));
+		#endif
 	}
 	#endif //DEBUG
 	LRESULT result = MyKeyboardProc2(code, wParam, lParam);
@@ -1398,255 +1432,33 @@ LRESULT CALLBACK MyKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
 #if DEBUG
 const char *vkeyList[256];
 
-void RegisterVKeyCode(const char* keyName, int keyCode)
-{
-	if (keyCode >= 0 && keyCode < 256)
-	{
-		vkeyList[keyCode] = keyName;
-	}
-}
-
 void RegisterVKeyCodes()
 {
+	extern const char* allKeyNamesMultistring;
+	const char* str = allKeyNamesMultistring;
 	for (int i = 0; i < 256; i++)
 	{
-		RegisterVKeyCode("", i);
+		vkeyList[i] = str;
+		size_t len = strlen(str);
+		str += len + 1;
 	}
-	RegisterVKeyCode("A", 'A');
-	RegisterVKeyCode("B", 'B');
-	RegisterVKeyCode("C", 'C');
-	RegisterVKeyCode("D", 'D');
-	RegisterVKeyCode("E", 'E');
-	RegisterVKeyCode("F", 'F');
-	RegisterVKeyCode("G", 'G');
-	RegisterVKeyCode("H", 'H');
-	RegisterVKeyCode("I", 'I');
-	RegisterVKeyCode("J", 'J');
-	RegisterVKeyCode("K", 'K');
-	RegisterVKeyCode("L", 'L');
-	RegisterVKeyCode("M", 'M');
-	RegisterVKeyCode("N", 'N');
-	RegisterVKeyCode("O", 'O');
-	RegisterVKeyCode("P", 'P');
-	RegisterVKeyCode("Q", 'Q');
-	RegisterVKeyCode("R", 'R');
-	RegisterVKeyCode("S", 'S');
-	RegisterVKeyCode("T", 'T');
-	RegisterVKeyCode("U", 'U');
-	RegisterVKeyCode("V", 'V');
-	RegisterVKeyCode("W", 'W');
-	RegisterVKeyCode("X", 'X');
-	RegisterVKeyCode("Y", 'Y');
-	RegisterVKeyCode("Z", 'Z');
-
-	RegisterVKeyCode("0", '0');
-	RegisterVKeyCode("1", '1');
-	RegisterVKeyCode("2", '2');
-	RegisterVKeyCode("3", '3');
-	RegisterVKeyCode("4", '4');
-	RegisterVKeyCode("5", '5');
-	RegisterVKeyCode("6", '6');
-	RegisterVKeyCode("7", '7');
-	RegisterVKeyCode("8", '8');
-	RegisterVKeyCode("9", '9');
-
-	RegisterVKeyCode("_00", 0x00);
-	RegisterVKeyCode("VK_LBUTTON", 0x01);
-	RegisterVKeyCode("VK_RBUTTON", 0x02);
-	RegisterVKeyCode("VK_CANCEL", 0x03);
-	RegisterVKeyCode("VK_MBUTTON", 0x04);
-	RegisterVKeyCode("VK_XBUTTON1", 0x05);
-	RegisterVKeyCode("VK_XBUTTON2", 0x06);
-	RegisterVKeyCode("VK_BACK", 0x08); //Backspace
-	RegisterVKeyCode("VK_TAB", 0x09);
-	RegisterVKeyCode("VK_CLEAR", 0x0C);
-	RegisterVKeyCode("VK_RETURN", 0x0D);
-	RegisterVKeyCode("VK_SHIFT", 0x10);
-	RegisterVKeyCode("VK_CONTROL", 0x11);
-	RegisterVKeyCode("VK_MENU", 0x12);
-	RegisterVKeyCode("VK_PAUSE", 0x13);
-	RegisterVKeyCode("VK_CAPITAL", 0x14); //Caps lock
-	RegisterVKeyCode("VK_KANA", 0x15);
-	RegisterVKeyCode("VK_IME_ON", 0x16);
-	RegisterVKeyCode("VK_JUNJA", 0x17);
-	RegisterVKeyCode("VK_FINAL", 0x18);
-	RegisterVKeyCode("VK_KANJI", 0x19);
-	RegisterVKeyCode("VK_IME_OFF", 0x1A);
-	RegisterVKeyCode("VK_ESCAPE", 0x1B);
-	RegisterVKeyCode("VK_CONVERT", 0x1C);
-	RegisterVKeyCode("VK_NONCONVERT", 0x1D);
-	RegisterVKeyCode("VK_ACCEPT", 0x1E);
-	RegisterVKeyCode("VK_MODECHANGE", 0x1F);
-	RegisterVKeyCode("VK_SPACE", 0x20);
-	RegisterVKeyCode("VK_PRIOR", 0x21); //Page Up
-	RegisterVKeyCode("VK_NEXT", 0x22); //Page Down
-	RegisterVKeyCode("VK_END", 0x23);
-	RegisterVKeyCode("VK_HOME", 0x24);
-	RegisterVKeyCode("VK_LEFT", 0x25);
-	RegisterVKeyCode("VK_UP", 0x26);
-	RegisterVKeyCode("VK_RIGHT", 0x27);
-	RegisterVKeyCode("VK_DOWN", 0x28);
-	RegisterVKeyCode("VK_SELECT", 0x29);
-	RegisterVKeyCode("VK_PRINT", 0x2A);
-	RegisterVKeyCode("VK_EXECUTE", 0x2B);
-	RegisterVKeyCode("VK_SNAPSHOT", 0x2C); //Print Screen
-	RegisterVKeyCode("VK_INSERT", 0x2D);
-	RegisterVKeyCode("VK_DELETE", 0x2E);
-	RegisterVKeyCode("VK_HELP", 0x2F);
-	RegisterVKeyCode("VK_LWIN", 0x5B);
-	RegisterVKeyCode("VK_RWIN", 0x5C);
-	RegisterVKeyCode("VK_APPS", 0x5D); //Menu Key
-	RegisterVKeyCode("VK_SLEEP", 0x5F);
-	RegisterVKeyCode("VK_NUMPAD0", 0x60);
-	RegisterVKeyCode("VK_NUMPAD1", 0x61);
-	RegisterVKeyCode("VK_NUMPAD2", 0x62);
-	RegisterVKeyCode("VK_NUMPAD3", 0x63);
-	RegisterVKeyCode("VK_NUMPAD4", 0x64);
-	RegisterVKeyCode("VK_NUMPAD5", 0x65);
-	RegisterVKeyCode("VK_NUMPAD6", 0x66);
-	RegisterVKeyCode("VK_NUMPAD7", 0x67);
-	RegisterVKeyCode("VK_NUMPAD8", 0x68);
-	RegisterVKeyCode("VK_NUMPAD9", 0x69);
-	RegisterVKeyCode("VK_MULTIPLY", 0x6A); //Numpad *
-	RegisterVKeyCode("VK_ADD", 0x6B); //Numpad +
-	RegisterVKeyCode("VK_SEPARATOR", 0x6C);
-	RegisterVKeyCode("VK_SUBTRACT", 0x6D); //Numpad -
-	RegisterVKeyCode("VK_DECIMAL", 0x6E); //Numpad .
-	RegisterVKeyCode("VK_DIVIDE", 0x6F); //Numpad /
-	RegisterVKeyCode("VK_F1", 0x70);
-	RegisterVKeyCode("VK_F2", 0x71);
-	RegisterVKeyCode("VK_F3", 0x72);
-	RegisterVKeyCode("VK_F4", 0x73);
-	RegisterVKeyCode("VK_F5", 0x74);
-	RegisterVKeyCode("VK_F6", 0x75);
-	RegisterVKeyCode("VK_F7", 0x76);
-	RegisterVKeyCode("VK_F8", 0x77);
-	RegisterVKeyCode("VK_F9", 0x78);
-	RegisterVKeyCode("VK_F10", 0x79);
-	RegisterVKeyCode("VK_F11", 0x7A);
-	RegisterVKeyCode("VK_F12", 0x7B);
-	RegisterVKeyCode("VK_F13", 0x7C);
-	RegisterVKeyCode("VK_F14", 0x7D);
-	RegisterVKeyCode("VK_F15", 0x7E);
-	RegisterVKeyCode("VK_F16", 0x7F);
-	RegisterVKeyCode("VK_F17", 0x80);
-	RegisterVKeyCode("VK_F18", 0x81);
-	RegisterVKeyCode("VK_F19", 0x82);
-	RegisterVKeyCode("VK_F20", 0x83);
-	RegisterVKeyCode("VK_F21", 0x84);
-	RegisterVKeyCode("VK_F22", 0x85);
-	RegisterVKeyCode("VK_F23", 0x86);
-	RegisterVKeyCode("VK_F24", 0x87);
-	RegisterVKeyCode("VK_NAVIGATION_VIEW", 0x88);
-	RegisterVKeyCode("VK_NAVIGATION_MENU", 0x89);
-	RegisterVKeyCode("VK_NAVIGATION_UP", 0x8A);
-	RegisterVKeyCode("VK_NAVIGATION_DOWN", 0x8B);
-	RegisterVKeyCode("VK_NAVIGATION_LEFT", 0x8C);
-	RegisterVKeyCode("VK_NAVIGATION_RIGHT", 0x8D);
-	RegisterVKeyCode("VK_NAVIGATION_ACCEPT", 0x8E);
-	RegisterVKeyCode("VK_NAVIGATION_CANCEL", 0x8F);
-	RegisterVKeyCode("VK_NUMLOCK", 0x90);
-	RegisterVKeyCode("VK_SCROLL", 0x91); //Scroll Lock
-	RegisterVKeyCode("VK_OEM_FJ_JISHO", 0x92);
-	RegisterVKeyCode("VK_OEM_FJ_MASSHOU", 0x93);
-	RegisterVKeyCode("VK_OEM_FJ_TOUROKU", 0x94);
-	RegisterVKeyCode("VK_OEM_FJ_LOYA", 0x95);
-	RegisterVKeyCode("VK_OEM_FJ_ROYA", 0x96);
-	RegisterVKeyCode("VK_LSHIFT", 0xA0);
-	RegisterVKeyCode("VK_RSHIFT", 0xA1);
-	RegisterVKeyCode("VK_LCONTROL", 0xA2);
-	RegisterVKeyCode("VK_RCONTROL", 0xA3);
-	RegisterVKeyCode("VK_LMENU", 0xA4); //Left Alt
-	RegisterVKeyCode("VK_RMENU", 0xA5); //Right Alt
-	RegisterVKeyCode("VK_BROWSER_BACK", 0xA6);
-	RegisterVKeyCode("VK_BROWSER_FORWARD", 0xA7);
-	RegisterVKeyCode("VK_BROWSER_REFRESH", 0xA8);
-	RegisterVKeyCode("VK_BROWSER_STOP", 0xA9);
-	RegisterVKeyCode("VK_BROWSER_SEARCH", 0xAA);
-	RegisterVKeyCode("VK_BROWSER_FAVORITES", 0xAB);
-	RegisterVKeyCode("VK_BROWSER_HOME", 0xAC);
-	RegisterVKeyCode("VK_VOLUME_MUTE", 0xAD);
-	RegisterVKeyCode("VK_VOLUME_DOWN", 0xAE);
-	RegisterVKeyCode("VK_VOLUME_UP", 0xAF);
-	RegisterVKeyCode("VK_MEDIA_NEXT_TRACK", 0xB0);
-	RegisterVKeyCode("VK_MEDIA_PREV_TRACK", 0xB1);
-	RegisterVKeyCode("VK_MEDIA_STOP", 0xB2);
-	RegisterVKeyCode("VK_MEDIA_PLAY_PAUSE", 0xB3);
-	RegisterVKeyCode("VK_LAUNCH_MAIL", 0xB4);
-	RegisterVKeyCode("VK_LAUNCH_MEDIA_SELECT", 0xB5);
-	RegisterVKeyCode("VK_LAUNCH_APP1", 0xB6);
-	RegisterVKeyCode("VK_LAUNCH_APP2", 0xB7);
-	RegisterVKeyCode("VK_OEM_1", 0xBA); //;
-	RegisterVKeyCode("VK_OEM_PLUS", 0xBB); //=
-	RegisterVKeyCode("VK_OEM_COMMA", 0xBC); //,
-	RegisterVKeyCode("VK_OEM_MINUS", 0xBD); //-
-	RegisterVKeyCode("VK_OEM_PERIOD", 0xBE); //.
-	RegisterVKeyCode("VK_OEM_2", 0xBF); ///
-	RegisterVKeyCode("VK_OEM_3", 0xC0); //`
-	RegisterVKeyCode("VK_GAMEPAD_A", 0xC3);
-	RegisterVKeyCode("VK_GAMEPAD_B", 0xC4);
-	RegisterVKeyCode("VK_GAMEPAD_X", 0xC5);
-	RegisterVKeyCode("VK_GAMEPAD_Y", 0xC6);
-	RegisterVKeyCode("VK_GAMEPAD_RIGHT_SHOULDER", 0xC7);
-	RegisterVKeyCode("VK_GAMEPAD_LEFT_SHOULDER", 0xC8);
-	RegisterVKeyCode("VK_GAMEPAD_LEFT_TRIGGER", 0xC9);
-	RegisterVKeyCode("VK_GAMEPAD_RIGHT_TRIGGER", 0xCA);
-	RegisterVKeyCode("VK_GAMEPAD_DPAD_UP", 0xCB);
-	RegisterVKeyCode("VK_GAMEPAD_DPAD_DOWN", 0xCC);
-	RegisterVKeyCode("VK_GAMEPAD_DPAD_LEFT", 0xCD);
-	RegisterVKeyCode("VK_GAMEPAD_DPAD_RIGHT", 0xCE);
-	RegisterVKeyCode("VK_GAMEPAD_MENU", 0xCF);
-	RegisterVKeyCode("VK_GAMEPAD_VIEW", 0xD0);
-	RegisterVKeyCode("VK_GAMEPAD_LEFT_THUMBSTICK_BUTTON", 0xD1);
-	RegisterVKeyCode("VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON", 0xD2);
-	RegisterVKeyCode("VK_GAMEPAD_LEFT_THUMBSTICK_UP", 0xD3);
-	RegisterVKeyCode("VK_GAMEPAD_LEFT_THUMBSTICK_DOWN", 0xD4);
-	RegisterVKeyCode("VK_GAMEPAD_LEFT_THUMBSTICK_RIGHT", 0xD5);
-	RegisterVKeyCode("VK_GAMEPAD_LEFT_THUMBSTICK_LEFT", 0xD6);
-	RegisterVKeyCode("VK_GAMEPAD_RIGHT_THUMBSTICK_UP", 0xD7);
-	RegisterVKeyCode("VK_GAMEPAD_RIGHT_THUMBSTICK_DOWN", 0xD8);
-	RegisterVKeyCode("VK_GAMEPAD_RIGHT_THUMBSTICK_RIGHT", 0xD9);
-	RegisterVKeyCode("VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT", 0xDA);
-	RegisterVKeyCode("VK_OEM_4", 0xDB); //[
-	RegisterVKeyCode("VK_OEM_5", 0xDC); //\ 
-	RegisterVKeyCode("VK_OEM_6", 0xDD); //]
-	RegisterVKeyCode("VK_OEM_7", 0xDE); //'
-	RegisterVKeyCode("VK_OEM_8", 0xDF);
-	RegisterVKeyCode("VK_OEM_AX", 0xE1);
-	RegisterVKeyCode("VK_OEM_102", 0xE2);
-	RegisterVKeyCode("VK_ICO_HELP", 0xE3);
-	RegisterVKeyCode("VK_ICO_00", 0xE4);
-	RegisterVKeyCode("VK_PROCESSKEY", 0xE5);
-	RegisterVKeyCode("VK_ICO_CLEAR", 0xE6);
-	RegisterVKeyCode("VK_PACKET", 0xE7);
-	RegisterVKeyCode("VK_OEM_RESET", 0xE9);
-	RegisterVKeyCode("VK_OEM_JUMP", 0xEA);
-	RegisterVKeyCode("VK_OEM_PA1", 0xEB);
-	RegisterVKeyCode("VK_OEM_PA2", 0xEC);
-	RegisterVKeyCode("VK_OEM_PA3", 0xED);
-	RegisterVKeyCode("VK_OEM_WSCTRL", 0xEE);
-	RegisterVKeyCode("VK_OEM_CUSEL", 0xEF);
-	RegisterVKeyCode("VK_OEM_ATTN", 0xF0);
-	RegisterVKeyCode("VK_OEM_FINISH", 0xF1);
-	RegisterVKeyCode("VK_OEM_COPY", 0xF2);
-	RegisterVKeyCode("VK_OEM_AUTO", 0xF3);
-	RegisterVKeyCode("VK_OEM_ENLW", 0xF4);
-	RegisterVKeyCode("VK_OEM_BACKTAB", 0xF5);
-	RegisterVKeyCode("VK_ATTN", 0xF6);
-	RegisterVKeyCode("VK_CRSEL", 0xF7);
-	RegisterVKeyCode("VK_EXSEL", 0xF8);
-	RegisterVKeyCode("VK_EREOF", 0xF9);
-	RegisterVKeyCode("VK_PLAY", 0xFA);
-	RegisterVKeyCode("VK_ZOOM", 0xFB);
-	RegisterVKeyCode("VK_NONAME", 0xFC);
-	RegisterVKeyCode("VK_PA1", 0xFD);
-	RegisterVKeyCode("VK_OEM_CLEAR", 0xFE);
-	RegisterVKeyCode("_FF", 0xFF);
 }
 
 const char* GetVKeyName(int key)
 {
-	return vkeyList[key & 255];
+	static char keyNameCopy[40];
+	const char* keyName = vkeyList[key & 0xFF];
+	int len = strlen(keyName);
+	if (len > 1 && key != 0 && key != 0xFF)
+	{
+		strcpy(keyNameCopy, "VK_");
+		strcpy(keyNameCopy + 3, keyName);
+	}
+	else
+	{
+		strcpy(keyNameCopy, keyName);
+	}
+	return keyNameCopy;
 }
 
 #endif //DEBUG
